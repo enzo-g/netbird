@@ -101,6 +101,10 @@ type Conn struct {
 	wgWatcherWg     sync.WaitGroup
 	wgWatcherCancel context.CancelFunc
 
+	latencyProber       *LatencyProber
+	latencyProberCancel context.CancelFunc
+	latencyProberWg     sync.WaitGroup
+
 	// used to store the remote Rosenpass key for Relayed connection in case of connection update from ice
 	rosenpassRemoteKey []byte
 
@@ -220,6 +224,7 @@ func (conn *Conn) Close(signalToRemote bool) {
 	}
 
 	conn.Log.Infof("close peer connection")
+	conn.stopLatencyProber()
 	conn.ctxCancel()
 
 	if conn.wgWatcherCancel != nil {
@@ -392,6 +397,7 @@ func (conn *Conn) onICEConnectionIsReady(priority conntype.ConnPriority, iceConn
 	conn.currentConnPriority = priority
 	conn.statusICE.SetConnected()
 	conn.updateIceState(iceConnInfo)
+	conn.startLatencyProber()
 	conn.doOnConnected(iceConnInfo.RosenpassPubKey, iceConnInfo.RosenpassAddr)
 }
 
@@ -510,6 +516,7 @@ func (conn *Conn) onRelayConnectionIsReady(rci RelayConnInfo) {
 	conn.setRelayedProxy(wgProxy)
 	conn.updateRelayStatus(rci.relayedConn.RemoteAddr().String(), rci.rosenpassPubKey)
 	conn.Log.Infof("start to communicate with peer via relay")
+	conn.startLatencyProber()
 	conn.doOnConnected(rci.rosenpassPubKey, rci.rosenpassAddr)
 }
 
@@ -850,4 +857,33 @@ func isController(config ConnConfig) bool {
 
 func isRosenpassEnabled(remoteRosenpassPubKey []byte) bool {
 	return remoteRosenpassPubKey != nil
+}
+
+func (conn *Conn) startLatencyProber() {
+	interval := latencyProbeInterval()
+	if interval <= 0 {
+		return
+	}
+
+	conn.stopLatencyProber()
+
+	wgIP := conn.config.WgConfig.AllowedIps[0].Addr().String()
+	conn.latencyProber = newLatencyProber(conn.config.Key, wgIP, conn.statusRecorder, conn.Log, interval)
+
+	var proberCtx context.Context
+	proberCtx, conn.latencyProberCancel = context.WithCancel(conn.ctx)
+	conn.latencyProberWg.Add(1)
+	go func() {
+		defer conn.latencyProberWg.Done()
+		conn.latencyProber.Start(proberCtx)
+	}()
+}
+
+func (conn *Conn) stopLatencyProber() {
+	if conn.latencyProberCancel != nil {
+		conn.latencyProberCancel()
+		conn.latencyProberCancel = nil
+	}
+	conn.latencyProberWg.Wait()
+	conn.latencyProber = nil
 }

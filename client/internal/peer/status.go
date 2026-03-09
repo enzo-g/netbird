@@ -868,15 +868,88 @@ func (d *Status) UpdateLatency(pubKey string, latency time.Duration) error {
 		return nil
 	}
 
+	routerPeers, subs, err := d.updateLatencyAndCollectNotify(pubKey, latency)
+	if err != nil {
+		return err
+	}
+	if subs == nil {
+		return nil
+	}
+
+	// Send notifications outside the lock to avoid blocking other Status
+	// operations if the subscriber channel is full.
+	for _, sub := range subs {
+		select {
+		case sub.eventsChan <- routerPeers:
+		case <-sub.ctx.Done():
+		}
+	}
+
+	return nil
+}
+
+// updateLatencyAndCollectNotify updates the peer latency under lock and, if the
+// change is significant, collects the notification data to be sent outside the lock.
+// Returns nil subs if no notification is needed.
+func (d *Status) updateLatencyAndCollectNotify(pubKey string, latency time.Duration) (map[string]RouterState, map[string]*StatusChangeSubscription, error) {
 	d.mux.Lock()
 	defer d.mux.Unlock()
+
 	peerState, ok := d.peers[pubKey]
 	if !ok {
-		return errors.New("peer doesn't exist")
+		return nil, nil, errors.New("peer doesn't exist")
 	}
+
+	oldLatency := peerState.Latency
 	peerState.Latency = latency
 	d.peers[pubKey] = peerState
-	return nil
+
+	if !shouldNotifyLatencyChange(oldLatency, latency) {
+		return nil, nil, nil
+	}
+
+	subs, ok := d.changeNotify[pubKey]
+	if !ok || len(subs) == 0 {
+		return nil, nil, nil
+	}
+
+	// Collect router peer states while we hold the lock
+	routerPeers := make(map[string]RouterState, len(d.changeNotify))
+	for pid := range d.changeNotify {
+		s, exists := d.peers[pid]
+		if !exists {
+			continue
+		}
+		routerPeers[pid] = RouterState{
+			Status:  s.ConnStatus,
+			Relayed: s.Relayed,
+			Latency: s.Latency,
+		}
+	}
+
+	return routerPeers, subs, nil
+}
+
+// shouldNotifyLatencyChange returns true if the latency change is significant enough
+// to warrant a route recalculation (>10ms absolute OR >20% relative change).
+func shouldNotifyLatencyChange(oldLatency, newLatency time.Duration) bool {
+	if oldLatency == 0 {
+		return true
+	}
+
+	diff := newLatency - oldLatency
+	if diff < 0 {
+		diff = -diff
+	}
+
+	// absolute threshold: >10ms change
+	if diff > 10*time.Millisecond {
+		return true
+	}
+
+	// relative threshold: >20% change
+	ratio := float64(diff) / float64(oldLatency)
+	return ratio > 0.2
 }
 
 // IsLoginRequired determines if a peer's login has expired.

@@ -149,6 +149,20 @@ func (w *Watcher) convertRouterPeerStatuses(states map[string]peer.RouterState) 
 // * Stability: In case of equal scores, the currently active route (if any) is maintained.
 //
 // It returns the ID of the selected optimal route.
+// latencyScore converts a latency duration to a score between 0 and 1000.
+// Lower latency = higher score: 1ms→999pts, 50ms→950pts, 500ms→500pts.
+// Zero latency (unmeasured) is treated as 999ms to deprioritize unknown routes.
+func latencyScore(latency time.Duration) float64 {
+	ms := float64(latency.Milliseconds())
+	if ms <= 0 {
+		ms = 999
+	}
+	if ms > 1000 {
+		ms = 1000
+	}
+	return 1000 - ms
+}
+
 func (w *Watcher) getBestRouteFromStatuses(routePeerStatuses map[route.ID]routerPeerStatus) (route.ID, routerPeerStatus) {
 	var chosen route.ID
 	chosenScore := float64(0)
@@ -174,29 +188,21 @@ func (w *Watcher) getBestRouteFromStatuses(routePeerStatuses map[route.ID]router
 			tempScore = float64(metricDiff) * 10
 		}
 
-		// in some temporal cases, latency can be 0, so we set it to 999ms to not block but try to avoid this route
-		latency := 999 * time.Millisecond
-		if peerStatus.latency != 0 {
-			latency = peerStatus.latency
-		} else if !peerStatus.relayed && peerStatus.status != peer.StatusIdle {
+		if peerStatus.latency == 0 && !peerStatus.relayed && peerStatus.status != peer.StatusIdle {
 			log.Tracef("peer %s has 0 latency: [%v]", r.Peer, w.handler)
 		}
 
-		// avoid negative tempScore on the higher latency calculation
-		if latency > 1*time.Second {
-			latency = 999 * time.Millisecond
-		}
+		// latency score: 0-1000 points (higher is better)
+		tempScore += latencyScore(peerStatus.latency)
 
-		// higher latency is worse score
-		tempScore += 1 - latency.Seconds()
-
-		// apply significant penalty for idle peers to ensure connected peers always take precedence
+		// apply significant bonus for connected peers to ensure they take precedence
+		// must exceed max possible idle score: metric(~100k) + latency(1k) + relay(100) ≈ 101.1k
 		if peerStatus.status == peer.StatusConnected {
-			tempScore += 100_000
+			tempScore += 200_000
 		}
 
 		if !peerStatus.relayed {
-			tempScore++
+			tempScore += 100
 		}
 
 		if tempScore > chosenScore || (tempScore == chosenScore && chosen == "") {
@@ -236,10 +242,12 @@ func (w *Watcher) getBestRouteFromStatuses(routePeerStatuses map[route.ID]router
 
 		log.Infof("network [%v] has not been assigned a routing peer as no peers from the list %s are currently available", w.handler, peers)
 	case chosen != currID:
-		// we compare the current score + 10ms to the chosen score to avoid flapping between routes
-		if currScore != 0 && currScore+0.01 > chosenScore {
-			log.Debugf("keeping current routing peer %s for [%v]: the score difference with latency is less than 0.01(10ms): current: %f, new: %f",
-				w.currentChosen.Peer, w.handler, currScore, chosenScore)
+		// hysteresis to avoid flapping between routes
+		// require at least 50 points improvement to switch (equivalent to ~50ms latency difference)
+		hysteresis := float64(50)
+		if currScore != 0 && currScore+hysteresis > chosenScore {
+			log.Debugf("keeping current routing peer %s for [%v]: score difference (%.0f) is within hysteresis (%.0f): current: %f, new: %f",
+				w.currentChosen.Peer, w.handler, chosenScore-currScore, hysteresis, currScore, chosenScore)
 			return currID, chosenStatus
 		}
 		var p string
